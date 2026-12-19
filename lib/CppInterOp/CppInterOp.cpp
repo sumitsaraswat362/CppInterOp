@@ -2156,14 +2156,24 @@ AnalyzeAllocType(const clang::FunctionDecl* Fn,
 
 namespace {
 struct AllocationTraverser : RecursiveASTVisitor<AllocationTraverser> {
-  std::unordered_map<const clang::VarDecl*, std::optional<AllocType>> varMap;
+  struct AllocNode {
+    enum class Kind { Fixed, Expr, Join };
+    Kind kind = Kind::Fixed;
+    const clang::Expr* expr = nullptr;
+    const AllocNode* left = nullptr;
+    const AllocNode* right = nullptr;
+    mutable std::optional<AllocType> cached;
+  };
+
+  std::deque<AllocNode> nodes;
+  std::unordered_map<const clang::VarDecl*, const AllocNode*> varMap;
   std::unordered_map<const clang::FunctionDecl*, std::optional<AllocType>>&
       visitedFuncs;
   // Result var keeps the combination all possible values of previous return
   // statements
   std::optional<AllocType> result;
   // A map every branch writes the previous value of overwriten variables
-  std::unordered_map<const clang::VarDecl*, std::optional<AllocType>>* undoLog =
+  std::unordered_map<const clang::VarDecl*, const AllocNode*>* undoLog =
       nullptr;
 
   AllocationTraverser(std::unordered_map<const clang::FunctionDecl*,
@@ -2192,6 +2202,51 @@ struct AllocationTraverser : RecursiveASTVisitor<AllocationTraverser> {
       return a;
     return AllocType::Unknown;
   }
+  const AllocNode* makeFixed(AllocType val) {
+    nodes.push_back(
+        AllocNode{AllocNode::Kind::Fixed, nullptr, nullptr, nullptr, val});
+    return &nodes.back();
+  }
+
+  const AllocNode* joinNodes(const AllocNode* a, const AllocNode* b) {
+    if (a == b)
+      return a;
+    nodes.push_back(
+        AllocNode{AllocNode::Kind::Join, nullptr, a, b, std::nullopt});
+    return &nodes.back();
+  }
+
+  const AllocNode* makeExpr(const clang::Expr* expr) {
+    const clang::Expr* finExpr = expr->IgnoreParenCasts();
+    if (const auto* DRE = dyn_cast<DeclRefExpr>(finExpr)) {
+      if (const auto* VD = dyn_cast<VarDecl>(DRE->getDecl())) {
+        auto it = varMap.find(VD);
+        if (it != varMap.end())
+          return it->second;
+      }
+      // FIXME: BindingDecl, NonTypeTemplateParmDecl are not handled
+      if (isa<BindingDecl>(DRE->getDecl()) ||
+          isa<NonTypeTemplateParmDecl>(DRE->getDecl()))
+        return makeFixed(AllocType::Unknown);
+      return makeFixed(AllocType::None);
+    }
+    nodes.push_back(
+        AllocNode{AllocNode::Kind::Expr, expr, nullptr, nullptr, std::nullopt});
+    return &nodes.back();
+  }
+
+  std::optional<AllocType> evalNode(const AllocNode* node) {
+    if (!node)
+      return std::nullopt;
+    if (node->cached.has_value())
+      return node->cached;
+    if (node->kind == AllocNode::Kind::Join)
+      node->cached = join(evalNode(node->left), evalNode(node->right));
+    else
+      node->cached = handleExpr(node->expr);
+    return node->cached;
+  }
+
   void undoOnVarMap() {
     for (auto& [VD, oldVal] : *undoLog)
       varMap[VD] = oldVal;
@@ -2201,8 +2256,7 @@ struct AllocationTraverser : RecursiveASTVisitor<AllocationTraverser> {
     TraverseStmt(IS->getConditionVariableDeclStmt());
     TraverseStmt(IS->getCond());
     auto* undoLogCopy = undoLog;
-    std::unordered_map<const clang::VarDecl*, std::optional<AllocType>>
-        undoLogThen;
+    std::unordered_map<const clang::VarDecl*, const AllocNode*> undoLogThen;
     undoLog = &undoLogThen;
     TraverseStmt(IS->getThen());
     auto* elseBranch = IS->getElse();
@@ -2210,7 +2264,7 @@ struct AllocationTraverser : RecursiveASTVisitor<AllocationTraverser> {
     if (!elseBranch) {
       for (auto& [VD, val] : undoLogThen) {
         // Overwrite varMap with join of overwriten and previous value
-        varMap[VD] = join(val, varMap[VD]);
+        varMap[VD] = joinNodes(val, varMap[VD]);
         // If branch is nested, inform upper branch about your changes
         if (undoLogCopy)
           undoLogCopy->try_emplace(VD, val);
@@ -2220,7 +2274,7 @@ struct AllocationTraverser : RecursiveASTVisitor<AllocationTraverser> {
     }
 
     // Save overwriten values in if branch to join
-    std::unordered_map<const clang::VarDecl*, std::optional<AllocType>>
+    std::unordered_map<const clang::VarDecl*, const AllocNode*>
         valuesInIfBranch;
     for (auto& [VD, val] : undoLogThen)
       valuesInIfBranch[VD] = varMap[VD];
@@ -2228,8 +2282,7 @@ struct AllocationTraverser : RecursiveASTVisitor<AllocationTraverser> {
     // Take changes on varMap back before going to else branch
     undoOnVarMap();
 
-    std::unordered_map<const clang::VarDecl*, std::optional<AllocType>>
-        undoLogElse;
+    std::unordered_map<const clang::VarDecl*, const AllocNode*> undoLogElse;
     undoLog = &undoLogElse;
     TraverseStmt(elseBranch);
 
@@ -2237,18 +2290,18 @@ struct AllocationTraverser : RecursiveASTVisitor<AllocationTraverser> {
       auto it2 = valuesInIfBranch.find(VD);
       // If var is just changed in else branch
       if (it2 == valuesInIfBranch.end()) {
-        varMap[VD] = join(val, varMap[VD]);
+        varMap[VD] = joinNodes(val, varMap[VD]);
         continue;
       }
       // If var is changed in both
-      varMap[VD] = join(varMap[VD], it2->second);
+      varMap[VD] = joinNodes(varMap[VD], it2->second);
     }
 
     for (auto& [VD, val] : valuesInIfBranch)
       // If var is changed in both, varMap carries new value from ELSE, if it is
       // just changed in THEN, varMap carries old value, so both situation
       // yields to same
-      varMap[VD] = join(val, varMap[VD]);
+      varMap[VD] = joinNodes(val, varMap[VD]);
 
     // Inform upper branch about changes done for both inner if and else branch
     if (undoLogCopy) {
@@ -2265,9 +2318,9 @@ struct AllocationTraverser : RecursiveASTVisitor<AllocationTraverser> {
   bool VisitVarDecl(VarDecl* VD) {
     Expr* expr = VD->getInit();
     if (expr)
-      varMap[VD] = handleExpr(expr);
+      varMap[VD] = makeExpr(expr);
     else
-      varMap[VD] = AllocType::None;
+      varMap[VD] = makeFixed(AllocType::None);
     return true;
   }
 
@@ -2287,13 +2340,13 @@ struct AllocationTraverser : RecursiveASTVisitor<AllocationTraverser> {
       if (undoLog)
         undoLog->try_emplace(VD, varMap[VD]);
       Expr* RHS = BO->getRHS();
-      varMap[VD] = handleExpr(RHS);
+      varMap[VD] = makeExpr(RHS);
       return true;
     }
     if (BO->isCompoundAssignmentOp()) {
       if (undoLog)
         undoLog->try_emplace(VD, varMap[VD]);
-      varMap[VD] = AllocType::Unknown;
+      varMap[VD] = makeFixed(AllocType::Unknown);
       return true;
     }
     return true;
@@ -2303,7 +2356,7 @@ struct AllocationTraverser : RecursiveASTVisitor<AllocationTraverser> {
     const clang::Expr* retExpr = RS->getRetValue();
     // Tmp is current return statement's AllocType value, result is combination
     // of previous return statements
-    std::optional<AllocType> tmp = handleExpr(retExpr);
+    std::optional<AllocType> tmp = evalNode(makeExpr(retExpr));
     if (!tmp.has_value())
       return true;
     if (!result.has_value()) {
@@ -2371,20 +2424,6 @@ struct AllocationTraverser : RecursiveASTVisitor<AllocationTraverser> {
     // Case: return new __type__
     if (const auto* CNE = dyn_cast<CXXNewExpr>(finExpr))
       return handleNew(CNE);
-
-    // Case: returns a variable
-    if (const auto* DRE = dyn_cast<DeclRefExpr>(finExpr)) {
-      if (const auto* VD = dyn_cast<VarDecl>(DRE->getDecl())) {
-        auto it = varMap.find(VD);
-        if (it != varMap.end())
-          return it->second;
-      }
-      // FIXME: BindingDecl, NonTypeTemplateParmDecl are not handled
-      if (isa<BindingDecl>(DRE->getDecl()) ||
-          isa<NonTypeTemplateParmDecl>(DRE->getDecl()))
-        return AllocType::Unknown;
-      return AllocType::None;
-    }
 
     // Case: malloc or another func call
     if (const auto* CE = dyn_cast<CallExpr>(finExpr))

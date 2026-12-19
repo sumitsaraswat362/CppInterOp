@@ -2284,6 +2284,42 @@ TYPED_TEST(CPPINTEROP_TEST_MODE, FunctionReflection_GetAllocType) {
     void* func71(){
       return func71_helper();
     }
+
+    int* func81(bool b) {
+      int* unused1 = func15(1);
+      int* unused2 = (int*)malloc(sizeof(int));
+      if (b)
+        unused2 = new int(1);
+      unused1 = func10(1);
+      return new int(1);
+    }
+
+    int* func82(bool b) {
+      int* x = new int(1);
+      int* y = x;
+      x = (int*)malloc(sizeof(int));
+      if (b)
+        x = func15(1);
+      return y;
+    }
+
+    int* func83(bool c1, bool c2) {
+      int* p = new int(1);
+      if (c1)
+        p = new int(2);
+      else
+        p = new int(3);
+      if (c2)
+        return p;
+      return p;
+    }
+
+    int* g_func84 = nullptr;
+    int* func84(bool b) {
+      if (b)
+        g_func84 = new int(1);
+      return g_func84;
+    }
     )";
   std::string include_flag =
       "-I" + std::string(CPPINTEROP_SRC_DIR) + "/unittests/CppInterOp/APINotes";
@@ -2364,6 +2400,10 @@ TYPED_TEST(CPPINTEROP_TEST_MODE, FunctionReflection_GetAllocType) {
 #ifndef __EMSCRIPTEN__
   TESTAC(71, Malloc);
 #endif
+  TESTAC(81, New);
+  TESTAC(82, New);
+  TESTAC(83, New);
+  TESTAC(84, Unknown);
 #undef TESTAC
 
   Cpp::DeleteInterpreter();
